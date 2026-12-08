@@ -72,6 +72,34 @@ pub fn create(
     Ok(tray)
 }
 
+/// Hides the window (to the tray). Done through Win32 like show_window, so egui's
+/// idea of the window state never gets out of sync.
+pub fn hide_window(hwnd: Option<isize>, ctx: &egui::Context) {
+    #[cfg(windows)]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe {
+            ShowWindow(h as HWND, SW_HIDE);
+        }
+        return;
+    }
+    let _ = hwnd;
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+}
+
+/// Is the window currently hidden in the tray?
+pub fn is_hidden(hwnd: Option<isize>) -> bool {
+    #[cfg(windows)]
+    if let Some(h) = hwnd {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        return unsafe { IsWindowVisible(h as HWND) } == 0;
+    }
+    let _ = hwnd;
+    false
+}
+
 /// Shows the window again (straight through Win32, egui pauses while the window is hidden).
 pub fn show_window(hwnd: Option<isize>, ctx: &egui::Context) {
     #[cfg(windows)]
@@ -88,8 +116,10 @@ pub fn show_window(hwnd: Option<isize>, ctx: &egui::Context) {
         }
     }
     #[cfg(not(windows))]
-    let _ = hwnd;
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    {
+        let _ = hwnd;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
 }

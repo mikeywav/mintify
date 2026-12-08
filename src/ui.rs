@@ -36,6 +36,7 @@ pub struct MintifyApp {
     theme_list: Vec<String>,
     /// Measured width of the controls (for centering)
     controls_w: f32,
+    hwnd: Option<isize>,
 }
 
 fn window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
@@ -94,6 +95,7 @@ impl MintifyApp {
             theme_msg: None,
             theme_list: theme::list_themes(),
             controls_w: 230.0,
+            hwnd,
         }
     }
 
@@ -224,7 +226,11 @@ impl eframe::App for MintifyApp {
         // close -> minimize to tray
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            tray::hide_window(self.hwnd, ctx);
+        }
+        // nothing to draw while hidden in the tray (saves CPU during playback)
+        if tray::is_hidden(self.hwnd) {
+            return;
         }
 
         let shared = self.shared.clone();

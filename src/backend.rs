@@ -457,6 +457,32 @@ impl Engine {
         })
     }
 
+    /// Soloist sometimes only sends the track ID (e.g. for tracks queued from another
+    /// device). Fetch the missing name/cover/length in the background.
+    fn complete_track(&self, t: &TrackInfo) {
+        if !t.name.is_empty() && t.duration_ms > 0 {
+            return;
+        }
+        crate::applog::log(format!("incomplete track info for {}, fetching", t.uri));
+        let session = self.session.clone();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        let uri = t.uri.clone();
+        tokio::spawn(async move {
+            let Some(full) = crate::meta::track_info(&session, &uri).await else {
+                crate::applog::log(format!("couldn't fetch track info for {uri}"));
+                return;
+            };
+            update(&shared, &ctx, |s| {
+                // only if this track is still playing
+                if s.now.as_ref().map_or(false, |n| n.uri == uri) {
+                    s.now = Some(full);
+                    s.change_counter += 1;
+                }
+            });
+        });
+    }
+
     fn apply_position(&self, pos: &Value, playing: bool) {
         let Some(position_ms) = pos.get("position_ms").and_then(Value::as_u64) else {
             return;
@@ -555,6 +581,9 @@ impl Engine {
                     .to_string();
                 let playing = status == "playing";
                 let track = v.get("item").and_then(|i| self.item_to_track(i));
+                if let Some(t) = &track {
+                    self.complete_track(t);
+                }
                 self.set(|s| {
                     if s.solo == SoloStatus::NeedsPairing || matches!(s.solo, SoloStatus::Starting)
                     {
@@ -578,6 +607,7 @@ impl Engine {
             }
             Event::TrackChanged(item) => {
                 if let Some(t) = self.item_to_track(&item) {
+                    self.complete_track(&t);
                     self.set(|s| {
                         s.now = Some(t);
                         s.pos_base_ms = 0;

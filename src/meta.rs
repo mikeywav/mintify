@@ -41,6 +41,13 @@ fn to_info(t: Track) -> Option<TrackInfo> {
     })
 }
 
+/// Track info for a single URI (used when Soloist only reports the ID).
+pub async fn track_info(session: &Session, uri: &str) -> Option<TrackInfo> {
+    let id = SpotifyUri::from_uri(uri).ok()?;
+    let track = Track::get(session, &id).await.ok()?;
+    to_info(track)
+}
+
 pub async fn playlist_tracks(session: &Session, playlist_id: &str) -> Result<Vec<TrackInfo>> {
     let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{playlist_id}"))
         .map_err(|e| anyhow!("Playlist-ID ungueltig: {e:?}"))?;
