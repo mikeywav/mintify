@@ -1,0 +1,46 @@
+[package]
+name = "mintify"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Spotify client for Windows"
+license = "MIT"
+repository = "https://github.com/mikeywav/mintify"
+authors = ["mikey.wav"]
+homepage = "https://github.com/mikeywav/"
+
+[dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+dirs = "6"
+eframe = "0.33"
+egui_extras = { version = "0.33", features = ["http", "image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "ico", "webp", "bmp", "gif"] }
+librespot = "0.8"
+librespot-oauth = "0.8"
+log = "0.4"
+raw-window-handle = "0.6"
+rfd = "0.15"
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+souvlaki = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = "0.28"
+tray-icon = "0.21"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# vergen 9.1 breaks the librespot-core 0.8 build script
+vergen = { version = "=9.0.6", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
+# static CRT, so no VC++ redistributable is needed
+static_vcruntime = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 4

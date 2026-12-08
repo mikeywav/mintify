@@ -1,0 +1,6 @@
+/target
+/dist
+/.cargo
+*.log
+build-log.txt
+github-publish.ps1

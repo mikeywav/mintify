@@ -1,0 +1,26 @@
+﻿MINTIFY – WICHTIGE HINWEISE
+Bitte vor der Installation lesen.
+
+1. Kein offizielles Spotify-Produkt
+Mintify ist ein unabhängiges, nicht-kommerzielles Projekt von mikey.wav. Es steht in keiner Verbindung zu Spotify AB, wird von Spotify weder unterstützt noch geprüft oder empfohlen.
+
+2. Marken und Rechte
+„Spotify“ sowie alle Spotify-Logos und -Namen sind Marken von Spotify AB. Alle Rechte an Musik, Podcasts, Covern, Texten und sonstigen Inhalten liegen bei Spotify bzw. den jeweiligen Rechteinhabern. Mintify speichert, kopiert oder verbreitet keine dieser Inhalte – es zeigt sie nur an und steuert die Wiedergabe über Spotifys offizielle Schnittstellen.
+
+3. Spotify Premium erforderlich
+Zum Abspielen von Musik benötigst du ein aktives Spotify-Premium-Abo. Außerdem brauchst du eine eigene (kostenlose) App und einen eigenen Soloist-API-Key im Spotify-Developer-Dashboard (https://developer.spotify.com/dashboard). Mintify führt dich beim ersten Start durch die Einrichtung.
+
+4. Spotify Soloist
+Die Wiedergabe läuft über „Spotify Soloist“, den offiziellen Player von Spotify. Soloist ist nicht Teil dieses Installers. Mintify lädt ihn beim ersten Start direkt von Spotifys Servern herunter und hält ihn automatisch aktuell. Für Soloist gelten ausschließlich die Bedingungen von Spotify.
+
+5. Deine Verantwortung
+Mit der Nutzung von Mintify musst du die Nutzungsbedingungen von Spotify (https://www.spotify.com/legal/end-user-agreement/) sowie die Spotify Developer Terms einhalten. Die Nutzung erfolgt auf eigene Verantwortung.
+
+6. Keine Gewährleistung
+Mintify wird „wie besehen“ bereitgestellt, ohne jede ausdrückliche oder stillschweigende Gewährleistung. Der Entwickler haftet nicht für Schäden, Datenverluste oder Einschränkungen deines Spotify-Kontos, die durch die Nutzung entstehen – soweit gesetzlich zulässig.
+
+7. Datenschutz
+Deine Anmeldedaten (Tokens), Einstellungen und Logs werden nur lokal auf deinem PC gespeichert (%APPDATA%\mintify) und ausschließlich an Spotify übertragen. Mintify sendet keine Daten an den Entwickler oder Dritte.
+
+Hersteller: mikey.wav
+Kontakt & Projekt: https://github.com/mikeywav/
