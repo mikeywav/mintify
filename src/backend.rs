@@ -20,6 +20,8 @@ pub enum Status {
     /// No client ID set up yet
     Setup,
     LoggingIn,
+    /// User pressed "log out"
+    LoggedOut,
     Ready,
     Error(String),
 }
@@ -160,6 +162,8 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const LOGGED_OUT: &str = "logged out";
+
 pub fn spawn(ctx: egui::Context, shared: Shared) -> UnboundedSender<Cmd> {
     let (tx, mut rx) = unbounded_channel();
     std::thread::Builder::new()
@@ -183,8 +187,13 @@ pub fn spawn(ctx: egui::Context, shared: Shared) -> UnboundedSender<Cmd> {
                         Ok(()) => break, // window was closed
                         Err(e) => {
                             crate::applog::log(format!("Backend-Fehler: {e:#}"));
+                            let logged_out = e.to_string() == LOGGED_OUT;
                             update(&shared, &ctx, |s| {
-                                s.status = Status::Error(format!("{e:#}"));
+                                s.status = if logged_out {
+                                    Status::LoggedOut
+                                } else {
+                                    Status::Error(format!("{e:#}"))
+                                };
                                 s.playing = false;
                                 s.pos_started = None;
                             });
@@ -279,8 +288,15 @@ async fn run(rx: &mut UnboundedReceiver<Cmd>, ctx: &egui::Context, shared: &Shar
                         s.simple("pause");
                     }
                     auth::logout();
-                    update(shared, ctx, |s| { s.now = None; s.playlists.clear(); });
-                    return Err(anyhow!("Abgemeldet."));
+                    update(shared, ctx, |s| {
+                        s.now = None;
+                        s.playing = false;
+                        s.pos_started = None;
+                        s.playlists.clear();
+                        s.user.clear();
+                        s.error = None;
+                    });
+                    return Err(anyhow!(LOGGED_OUT));
                 }
                 Some(c) => eng.handle(c).await,
             },
@@ -289,7 +305,7 @@ async fn run(rx: &mut UnboundedReceiver<Cmd>, ctx: &egui::Context, shared: &Shar
                     eng.on_solo(ev).await;
                 }
             },
-            _ = tick.tick() => eng.maintain().await,
+            _ = tick.tick() => eng.maintain().await?,
         }
     }
 }
@@ -937,12 +953,23 @@ impl Engine {
     }
 
     /// Every 30s: refresh tokens before they expire.
-    async fn maintain(&mut self) {
+    /// Returns an error only when the login is gone and the user has to sign in again.
+    async fn maintain(&mut self) -> Result<()> {
         let soon = Instant::now() + Duration::from_secs(300);
         if self.token.expires_at <= soon {
             match auth::refresh(&self.oauth, &self.token).await {
                 Ok(t) => self.token = t,
-                Err(e) => self.error(format!("{e:#}")),
+                Err(auth::RefreshError::Expired(e)) => {
+                    crate::applog::log(format!("Login expired: {e}"));
+                    return Err(anyhow!("Deine Spotify-Anmeldung ist abgelaufen. Bitte melde dich neu an."));
+                }
+                Err(auth::RefreshError::Temporary(e)) => {
+                    // only bother the user once the token is really dead
+                    if self.token.expires_at <= Instant::now() {
+                        self.error("Keine Verbindung zu Spotify – versuche es gleich nochmal …".into());
+                    }
+                    crate::applog::log(format!("Refresh postponed: {e}"));
+                }
             }
         }
         if self.session.is_invalid() {
@@ -956,8 +983,18 @@ impl Engine {
                     self.api.set_token(t.access_token.clone());
                     self.web_token = t;
                 }
-                Err(e) => self.error(format!("{e:#}")),
+                Err(auth::RefreshError::Expired(e)) => {
+                    crate::applog::log(format!("Web login expired: {e}"));
+                    return Err(anyhow!("Deine Spotify-Anmeldung ist abgelaufen. Bitte melde dich neu an."));
+                }
+                Err(auth::RefreshError::Temporary(e)) => {
+                    if self.web_token.expires_at <= Instant::now() {
+                        self.error("Keine Verbindung zu Spotify – versuche es gleich nochmal …".into());
+                    }
+                    crate::applog::log(format!("Web refresh postponed: {e}"));
+                }
             }
         }
+        Ok(())
     }
 }

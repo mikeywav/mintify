@@ -198,10 +198,7 @@ impl Api {
                     "  Antwort: {}",
                     body.chars().take(500).collect::<String>()
                 ));
-                return Err(anyhow!(
-                    "Spotify-API {status}: {}",
-                    body.chars().take(200).collect::<String>()
-                ));
+                return Err(anyhow!(friendly_error(status.as_u16(), &body)));
             }
             let text = resp.text().await?;
             return serde_json::from_str::<T>(&text).map_err(|e| {
@@ -231,10 +228,8 @@ impl Api {
             return Ok(());
         }
         let text = resp.text().await.unwrap_or_default();
-        Err(anyhow!(
-            "Spotify-API {status}: {}",
-            text.chars().take(200).collect::<String>()
-        ))
+        crate::applog::log(format!("  Antwort: {}", text.chars().take(500).collect::<String>()));
+        Err(anyhow!(friendly_error(status.as_u16(), &text)))
     }
 
     /// ID of a Spotify Connect device by name
@@ -349,5 +344,29 @@ impl Api {
             }
         }
         Ok(out)
+    }
+}
+
+/// Turns a Spotify error answer into something readable.
+/// The raw answer always ends up in mintify.log.
+fn friendly_error(status: u16, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    match status {
+        401 => "Spotify-Anmeldung wird gerade erneuert – versuch es gleich nochmal.".into(),
+        403 if message.to_lowercase().contains("premium") => {
+            "Für die Wiedergabe brauchst du Spotify Premium.".into()
+        }
+        403 => "Spotify erlaubt das für deine Developer-App nicht (Dev-Mode-Limit).".into(),
+        404 if message.to_lowercase().contains("device") => {
+            "Player nicht gefunden – warte kurz, bis Mintify bereit ist.".into()
+        }
+        404 => "Nicht gefunden (evtl. gelöscht oder nicht öffentlich).".into(),
+        429 => "Zu viele Anfragen – Spotify bremst gerade, kurz warten.".into(),
+        500..=599 => "Spotify-Server hat gerade Probleme – versuch es gleich nochmal.".into(),
+        _ if !message.is_empty() => format!("Spotify: {message}"),
+        _ => format!("Spotify-Fehler {status}"),
     }
 }

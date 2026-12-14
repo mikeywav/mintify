@@ -125,13 +125,19 @@ pub async fn web_login(client: &OAuthClient) -> Result<OAuthToken> {
 async fn login_with(client: &OAuthClient, file: PathBuf) -> Result<OAuthToken> {
     if let Some(stored) = load(&file) {
         match client.refresh_token_async(&stored.refresh_token).await {
-            Ok(t) => {
+            Ok(mut t) => {
+                // Spotify often leaves the refresh token out of the answer.
+                // Without this the next refresh fails with "refresh_token must be supplied".
+                if t.refresh_token.is_empty() {
+                    t.refresh_token = stored.refresh_token.clone();
+                }
                 save(&t, &file);
                 return Ok(t);
             }
-            Err(e) => crate::applog::log(format!(
-                "Gespeicherter Login abgelaufen, neue Anmeldung: {e}"
-            )),
+            Err(e) => {
+                crate::applog::log(format!("Stored login no longer valid, logging in again: {e}"));
+                let _ = std::fs::remove_file(&file);
+            }
         }
     }
     let t = client
@@ -142,24 +148,63 @@ async fn login_with(client: &OAuthClient, file: PathBuf) -> Result<OAuthToken> {
     Ok(t)
 }
 
-pub async fn refresh(client: &OAuthClient, old: &OAuthToken) -> Result<OAuthToken> {
+/// Why a token refresh failed.
+pub enum RefreshError {
+    /// Login is gone for good (revoked, expired, no refresh token): log in again.
+    Expired(String),
+    /// Network hiccup or Spotify server trouble: just try again later.
+    Temporary(String),
+}
+
+pub async fn refresh(client: &OAuthClient, old: &OAuthToken) -> std::result::Result<OAuthToken, RefreshError> {
     refresh_with(client, old, token_file()).await
 }
 
-pub async fn web_refresh(client: &OAuthClient, old: &OAuthToken) -> Result<OAuthToken> {
+pub async fn web_refresh(client: &OAuthClient, old: &OAuthToken) -> std::result::Result<OAuthToken, RefreshError> {
     refresh_with(client, old, web_token_file()).await
 }
 
-async fn refresh_with(client: &OAuthClient, old: &OAuthToken, file: PathBuf) -> Result<OAuthToken> {
-    let mut t = client
-        .refresh_token_async(&old.refresh_token)
-        .await
-        .map_err(|e| anyhow!("Token-Erneuerung fehlgeschlagen: {e}"))?;
-    if t.refresh_token.is_empty() {
-        t.refresh_token = old.refresh_token.clone();
+async fn refresh_with(
+    client: &OAuthClient,
+    old: &OAuthToken,
+    file: PathBuf,
+) -> std::result::Result<OAuthToken, RefreshError> {
+    // Fall back to the saved refresh token if the one in memory is empty
+    let refresh_token = if !old.refresh_token.is_empty() {
+        old.refresh_token.clone()
+    } else if let Some(stored) = load(&file) {
+        stored.refresh_token
+    } else {
+        return Err(RefreshError::Expired("no refresh token stored".into()));
+    };
+
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match client.refresh_token_async(&refresh_token).await {
+            Ok(mut t) => {
+                if t.refresh_token.is_empty() {
+                    t.refresh_token = refresh_token.clone();
+                }
+                save(&t, &file);
+                return Ok(t);
+            }
+            Err(e) => {
+                last = e.to_string();
+                crate::applog::log(format!("Token refresh failed (attempt {}): {last}", attempt + 1));
+                let lower = last.to_lowercase();
+                if lower.contains("invalid_grant")
+                    || lower.contains("invalid_request")
+                    || lower.contains("invalid_client")
+                    || lower.contains("revoked")
+                {
+                    let _ = std::fs::remove_file(&file);
+                    return Err(RefreshError::Expired(last));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2 << attempt)).await;
+            }
+        }
     }
-    save(&t, &file);
-    Ok(t)
+    Err(RefreshError::Temporary(last))
 }
 
 fn load(file: &PathBuf) -> Option<Stored> {

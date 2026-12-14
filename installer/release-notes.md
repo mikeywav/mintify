@@ -1,7 +1,6 @@
 Bugfix release.
 
-- Starting Mintify while it's already in the tray no longer opens a second copy, it brings the existing window back instead.
-- Closing to the tray works again after the window was restored from the tray.
-- Tracks that were queued from another device (e.g. still playing from an old Spotify session) now show their name, artist, cover and length.
-
-Download `Mintify-Setup-0.1.2.exe` below and run it, it updates your current install.
+- Fixed the "refresh_token must be supplied" error. Spotify sometimes leaves the refresh token out when renewing a login, and Mintify then lost it after the first renewal.
+- If your login really expires, Mintify now asks you to sign in again instead of showing the same error every 30 seconds.
+- Spotify API errors are shown as short, readable messages and disappear on their own after a few seconds. The full answer still goes to mintify.log.
+- New "Account" section in the settings with a log out button.

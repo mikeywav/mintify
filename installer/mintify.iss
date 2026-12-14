@@ -2,7 +2,7 @@
 ; build with installer\build-installer.ps1
 
 #define MyAppName "Mintify"
-#define MyAppVersion "0.1.2"
+#define MyAppVersion "0.1.3"
 #define MyAppPublisher "mikey.wav"
 #define MyAppURL "https://github.com/mikeywav/"
 #define MyAppExeName "mintify.exe"

@@ -6,7 +6,7 @@ use crate::theme;
 use crate::{icon, media, tray};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Vec2};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(PartialEq)]
@@ -37,6 +37,8 @@ pub struct MintifyApp {
     /// Measured width of the controls (for centering)
     controls_w: f32,
     hwnd: Option<isize>,
+    /// Error text shown in the banner and since when (hidden after a few seconds)
+    banner: Option<(String, Instant)>,
 }
 
 fn window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
@@ -96,6 +98,7 @@ impl MintifyApp {
             theme_list: theme::list_themes(),
             controls_w: 230.0,
             hwnd,
+            banner: None,
         }
     }
 
@@ -253,6 +256,10 @@ impl eframe::App for MintifyApp {
                 egui::CentralPanel::default().show(ctx, |ui| self.login_screen(ui, Some(&msg)));
                 return;
             }
+            Status::LoggedOut => {
+                egui::CentralPanel::default().show(ctx, |ui| self.logged_out_screen(ui));
+                return;
+            }
             Status::Ready => {}
         }
 
@@ -299,8 +306,26 @@ impl eframe::App for MintifyApp {
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
+                // keep the banner for 8s, then clear it on its own
+                let mut visible_error = None;
                 if let Some(err) = &st.error {
-                    let err = err.clone();
+                    match &self.banner {
+                        Some((text, since)) if text == err => {
+                            if since.elapsed() > Duration::from_secs(8) {
+                                dismiss_error = true;
+                            } else {
+                                visible_error = Some(err.clone());
+                                ctx.request_repaint_after(Duration::from_millis(500));
+                            }
+                        }
+                        _ => {
+                            self.banner = Some((err.clone(), Instant::now()));
+                            visible_error = Some(err.clone());
+                            ctx.request_repaint_after(Duration::from_millis(500));
+                        }
+                    }
+                }
+                if let Some(err) = visible_error {
                     ui.horizontal(|ui| {
                         ui.colored_label(theme::danger(), format!("⚠ {err}"));
                         if ui.small_button("✕").clicked() {
@@ -318,6 +343,7 @@ impl eframe::App for MintifyApp {
 
         drop(st);
         if dismiss_error {
+            self.banner = None;
             if let Ok(mut s) = self.shared.lock() {
                 s.error = None;
             }
@@ -423,7 +449,7 @@ impl MintifyApp {
                     ui.colored_label(theme::danger(), msg);
                     ui.add_space(8.0);
                     if ui
-                        .button(RichText::new("Erneut versuchen").color(theme::accent()))
+                        .button(RichText::new("Neu anmelden").color(theme::accent()))
                         .clicked()
                     {
                         self.send(Cmd::Retry);
@@ -433,6 +459,30 @@ impl MintifyApp {
                         self.send(Cmd::Retry);
                     }
                 }
+            }
+        });
+    }
+
+    fn logged_out_screen(&self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.25);
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(96.0)));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Mintify").size(32.0).strong().color(theme::accent()));
+            ui.add_space(12.0);
+            ui.label("Du bist abgemeldet.");
+            ui.label(
+                RichText::new(
+                    "Für ein anderes Konto melde dich vorher im Browser auf spotify.com ab.",
+                )
+                .color(theme::secondary()),
+            );
+            ui.add_space(10.0);
+            if ui
+                .button(RichText::new("  Anmelden  ").size(16.0).color(theme::accent()))
+                .clicked()
+            {
+                self.send(Cmd::Retry);
             }
         });
     }
@@ -994,6 +1044,26 @@ impl MintifyApp {
     fn settings_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, st: &State) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new("Einstellungen").size(30.0).strong());
+            ui.add_space(12.0);
+
+            section(ui, "Konto", |ui| {
+                ui.horizontal(|ui| {
+                    let name = if st.user.is_empty() { "Spotify" } else { st.user.as_str() };
+                    ui.label(RichText::new(format!("👤 Angemeldet als {name}")).color(theme::text()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("Abmelden").color(theme::danger()))
+                            .clicked()
+                        {
+                            self.send(Cmd::Logout);
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Löscht die gespeicherte Anmeldung auf diesem PC.")
+                        .color(theme::secondary()),
+                );
+            });
             ui.add_space(12.0);
 
             // Playback
