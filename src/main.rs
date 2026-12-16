@@ -10,6 +10,7 @@ mod logo;
 mod media;
 mod meta;
 mod soloist;
+mod taskbar;
 mod theme;
 mod tray;
 mod ui;

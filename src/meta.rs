@@ -2,7 +2,7 @@
 //! Needed because developer apps only get the tracks of playlists you own
 //! (followed playlists and Spotify mixes come back empty from the Web API).
 
-use crate::api::TrackInfo;
+use crate::api::{ArtistRef, TrackInfo};
 use anyhow::{anyhow, Result};
 use librespot::core::{session::Session, spotify_uri::SpotifyUri};
 use librespot::metadata::{Metadata, Playlist, Track};
@@ -25,16 +25,22 @@ fn to_info(t: Track) -> Option<TrackInfo> {
         .min_by_key(|i| i.width)
         .and_then(|i| i.id.to_base16().ok())
         .map(|h| format!("https://i.scdn.co/image/{h}"));
+    // artist IDs stay empty here, clicking a name looks the artist up by name
+    let artist_refs: Vec<ArtistRef> = t
+        .artists
+        .iter()
+        .map(|a| ArtistRef {
+            id: String::new(),
+            name: a.name.clone(),
+        })
+        .collect();
     Some(TrackInfo {
         uri,
         name: t.name.clone(),
-        artists: t
-            .artists
-            .iter()
-            .map(|a| a.name.clone())
-            .collect::<Vec<_>>()
-            .join(", "),
+        artists: crate::api::join_names(&artist_refs),
+        artist_refs,
         album: t.album.name.clone(),
+        album_id: None,
         cover,
         cover_small,
         duration_ms: t.duration.max(0) as u32,

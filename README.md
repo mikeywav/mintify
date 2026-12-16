@@ -15,8 +15,9 @@ I got tired of the official Spotify app eating 400+ MB of RAM in the background 
 ## What it does
 
 - Browse your playlists and liked songs, search for tracks
+- Like songs, add them to your playlists, open artist and album pages
 - Playback through Spotify Soloist (downloaded from Spotify on first launch and kept up to date automatically)
-- Tray icon, a small always-on-top mini player, media keys
+- Tray icon, a small always-on-top mini player, media keys, play/pause/skip buttons in the taskbar preview
 - Themes, a color editor and layout options (player bar top or bottom, sidebar left or right, sizes, etc.)
 - Custom app/tray icon from any image
 

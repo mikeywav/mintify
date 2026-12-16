@@ -1,6 +1,6 @@
 //! UI: sidebar, track list, search, player bar and mini player.
 
-use crate::api::TrackInfo;
+use crate::api::{ArtistRef, TrackInfo};
 use crate::backend::{self, Cmd, Repeat, Shared, SoloStatus, State, Status, ViewKind};
 use crate::theme;
 use crate::{icon, media, tray};
@@ -39,6 +39,8 @@ pub struct MintifyApp {
     hwnd: Option<isize>,
     /// Error text shown in the banner and since when (hidden after a few seconds)
     banner: Option<(String, Instant)>,
+    /// Same for success messages
+    notice: Option<(String, Instant)>,
 }
 
 fn window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
@@ -70,6 +72,7 @@ impl MintifyApp {
             }
         };
         media::spawn(hwnd, tx.clone(), shared.clone());
+        crate::taskbar::install(hwnd, tx.clone());
 
         let logo = cc.egui_ctx.load_texture(
             "mintify-logo",
@@ -99,6 +102,7 @@ impl MintifyApp {
             controls_w: 230.0,
             hwnd,
             banner: None,
+            notice: None,
         }
     }
 
@@ -147,7 +151,137 @@ impl MintifyApp {
 fn context_uri(kind: &ViewKind) -> Option<String> {
     match kind {
         ViewKind::Playlist(id) => Some(format!("spotify:playlist:{id}")),
+        ViewKind::Album(id) => Some(format!("spotify:album:{id}")),
         _ => None,
+    }
+}
+
+/// Artists of a track, also for tracks where we only have the joined names
+fn artist_list(t: &TrackInfo) -> Vec<ArtistRef> {
+    if !t.artist_refs.is_empty() {
+        return t.artist_refs.clone();
+    }
+    t.artists
+        .split(", ")
+        .filter(|n| !n.is_empty())
+        .map(|n| ArtistRef {
+            id: String::new(),
+            name: n.to_string(),
+        })
+        .collect()
+}
+
+/// Text that works like a link: hand cursor and underline on hover
+fn link_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) -> egui::Response {
+    let resp = ui
+        .add(egui::Label::new(RichText::new(text).size(size).color(color)).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        let r = resp.rect;
+        ui.painter()
+            .hline(r.x_range(), r.bottom() - 1.0, egui::Stroke::new(1.0, color));
+    }
+    resp
+}
+
+/// Comma separated, clickable artist names. Returns the clicked artist.
+fn artist_links(ui: &mut egui::Ui, t: &TrackInfo, size: f32) -> Option<ArtistRef> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        let clip = ui.max_rect().intersect(ui.clip_rect());
+        ui.set_clip_rect(clip);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, a) in artist_list(t).into_iter().enumerate() {
+            if i > 0 {
+                ui.label(RichText::new(", ").size(size).color(theme::secondary()));
+            }
+            if link_label(ui, &a.name, size, theme::secondary()).clicked() {
+                clicked = Some(a);
+            }
+        }
+    });
+    clicked
+}
+
+/// Heart for liking a track
+fn heart_button(ui: &mut egui::Ui, liked: bool, size: f32) -> egui::Response {
+    let (text, color) = if liked {
+        ("♥", theme::accent())
+    } else {
+        ("♡", theme::secondary())
+    };
+    ui.add(egui::Button::new(RichText::new(text).size(size).color(color)).frame(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if liked {
+            "Aus Lieblingssongs entfernen"
+        } else {
+            "Zu Lieblingssongs hinzufügen"
+        })
+}
+
+/// Playlists the user may add tracks to
+fn own_playlists(st: &State) -> Vec<crate::api::PlaylistInfo> {
+    st.playlists
+        .iter()
+        .filter(|p| st.user_id.is_empty() || p.owner_id == st.user_id || p.collaborative)
+        .cloned()
+        .collect()
+}
+
+/// Playlist list for the "add to playlist" menus
+fn playlist_picker(ui: &mut egui::Ui, st: &State, uri: &str, cmds: &mut Vec<Cmd>) {
+    let lists = own_playlists(st);
+    if lists.is_empty() {
+        ui.label(RichText::new("Keine eigenen Playlists").color(theme::secondary()));
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for p in lists {
+                if ui.button(&p.name).clicked() {
+                    cmds.push(Cmd::AddToPlaylist(p.id.clone(), vec![uri.to_string()]));
+                }
+            }
+        });
+}
+
+/// Right-click menu of a track
+fn track_menu(ui: &mut egui::Ui, st: &State, t: &TrackInfo, cmds: &mut Vec<Cmd>, nav: &mut bool) {
+    let liked = st.liked.contains(&t.uri);
+    let like_text = if liked {
+        "♥  Aus Lieblingssongs entfernen"
+    } else {
+        "♡  Zu Lieblingssongs hinzufügen"
+    };
+    if ui.button(like_text).clicked() {
+        cmds.push(Cmd::SetLiked(t.uri.clone(), !liked));
+    }
+    ui.menu_button("+  Zur Playlist hinzufügen", |ui| {
+        playlist_picker(ui, st, &t.uri, cmds);
+    });
+    ui.separator();
+    for a in artist_list(t) {
+        if ui.button(format!("👤  {}", a.name)).clicked() {
+            cmds.push(Cmd::OpenArtist {
+                id: a.id.clone(),
+                name: a.name.clone(),
+            });
+            *nav = true;
+        }
+    }
+    if let Some(album_id) = &t.album_id {
+        if ui.button("💿  Zum Album").clicked() {
+            cmds.push(Cmd::OpenAlbum(album_id.clone()));
+            *nav = true;
+        }
+    }
+    ui.separator();
+    if ui.button("🔗  Link kopieren").clicked() {
+        if let Some(id) = t.uri.strip_prefix("spotify:track:") {
+            ui.ctx()
+                .copy_text(format!("https://open.spotify.com/track/{id}"));
+        }
     }
 }
 
@@ -157,18 +291,23 @@ fn fmt_time(ms: u32) -> String {
 }
 
 fn cover(ui: &mut egui::Ui, url: Option<&str>, size: f32) {
+    cover_rounded(ui, url, size, 4.0);
+}
+
+fn cover_rounded(ui: &mut egui::Ui, url: Option<&str>, size: f32, radius: f32) {
     let size = Vec2::splat(size);
     match url {
         Some(u) => {
             ui.add(
                 egui::Image::new(u.to_string())
                     .fit_to_exact_size(size)
-                    .corner_radius(4.0),
+                    .corner_radius(radius),
             );
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect_filled(rect, 4.0, theme::surface_hover());
+            ui.painter()
+                .rect_filled(rect, radius, theme::surface_hover());
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -241,6 +380,7 @@ impl eframe::App for MintifyApp {
         if st.playing {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        crate::taskbar::set_playing(st.playing);
 
         match &st.status {
             Status::Setup => {
@@ -269,6 +409,7 @@ impl eframe::App for MintifyApp {
         }
 
         let mut dismiss_error = false;
+        let mut dismiss_notice = false;
         let layout = self.appearance.layout.clone();
         let player_panel = if layout.player_top {
             egui::TopBottomPanel::top("player")
@@ -325,6 +466,29 @@ impl eframe::App for MintifyApp {
                         }
                     }
                 }
+                // success messages: 3s
+                let mut visible_notice = None;
+                if let Some(text) = &st.notice {
+                    match &self.notice {
+                        Some((shown, since)) if shown == text => {
+                            if since.elapsed() > Duration::from_secs(3) {
+                                dismiss_notice = true;
+                            } else {
+                                visible_notice = Some(text.clone());
+                                ctx.request_repaint_after(Duration::from_millis(500));
+                            }
+                        }
+                        _ => {
+                            self.notice = Some((text.clone(), Instant::now()));
+                            visible_notice = Some(text.clone());
+                            ctx.request_repaint_after(Duration::from_millis(500));
+                        }
+                    }
+                }
+                if let Some(text) = visible_notice {
+                    ui.colored_label(theme::accent(), format!("✔ {text}"));
+                    ui.add_space(6.0);
+                }
                 if let Some(err) = visible_error {
                     ui.horizontal(|ui| {
                         ui.colored_label(theme::danger(), format!("⚠ {err}"));
@@ -342,6 +506,12 @@ impl eframe::App for MintifyApp {
             });
 
         drop(st);
+        if dismiss_notice {
+            self.notice = None;
+            if let Ok(mut s) = self.shared.lock() {
+                s.notice = None;
+            }
+        }
         if dismiss_error {
             self.banner = None;
             if let Ok(mut s) = self.shared.lock() {
@@ -468,7 +638,12 @@ impl MintifyApp {
             ui.add_space(ui.available_height() * 0.25);
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(96.0)));
             ui.add_space(8.0);
-            ui.label(RichText::new("Mintify").size(32.0).strong().color(theme::accent()));
+            ui.label(
+                RichText::new("Mintify")
+                    .size(32.0)
+                    .strong()
+                    .color(theme::accent()),
+            );
             ui.add_space(12.0);
             ui.label("Du bist abgemeldet.");
             ui.label(
@@ -479,7 +654,11 @@ impl MintifyApp {
             );
             ui.add_space(10.0);
             if ui
-                .button(RichText::new("  Anmelden  ").size(16.0).color(theme::accent()))
+                .button(
+                    RichText::new("  Anmelden  ")
+                        .size(16.0)
+                        .color(theme::accent()),
+                )
                 .clicked()
             {
                 self.send(Cmd::Retry);
@@ -612,6 +791,7 @@ impl MintifyApp {
             return;
         }
 
+        let is_artist = matches!(view.kind, ViewKind::Artist(_));
         ui.horizontal(|ui| {
             if view.kind == ViewKind::Liked {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(140.0), Sense::hover());
@@ -623,6 +803,8 @@ impl MintifyApp {
                     egui::FontId::proportional(56.0),
                     theme::on_accent(),
                 );
+            } else if is_artist {
+                cover_rounded(ui, view.cover.as_deref(), 140.0, 70.0);
             } else {
                 cover(ui, view.cover.as_deref(), 140.0);
             }
@@ -648,6 +830,56 @@ impl MintifyApp {
             ui.spinner();
             return;
         }
+
+        // albums and singles of an artist
+        if !view.albums.is_empty() {
+            ui.label(RichText::new("Alben & Singles").size(18.0).strong());
+            ui.add_space(4.0);
+            let mut open_album = None;
+            egui::ScrollArea::horizontal()
+                .id_salt("artist-albums")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for a in &view.albums {
+                            let resp = ui
+                                .vertical(|ui| {
+                                    ui.set_width(130.0);
+                                    cover(ui, a.cover.as_deref(), 130.0);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&a.name).strong())
+                                            .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(&a.info).size(12.0).color(theme::secondary()),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    resp.rect.expand(4.0),
+                                    6.0,
+                                    Color32::from_white_alpha(8),
+                                );
+                            }
+                            if resp.clicked() {
+                                open_album = Some(a.id.clone());
+                            }
+                            ui.add_space(8.0);
+                        }
+                    });
+                });
+            if let Some(id) = open_album {
+                self.send(Cmd::OpenAlbum(id));
+            }
+            ui.add_space(10.0);
+            if !view.tracks.is_empty() {
+                ui.label(RichText::new("Beliebt").size(18.0).strong());
+                ui.add_space(4.0);
+            }
+        }
+
         let tracks = view.tracks.clone();
         let ctx_uri = context_uri(&view.kind);
         self.track_table(ui, st, &tracks, ctx_uri);
@@ -703,7 +935,8 @@ impl MintifyApp {
         } else {
             0.0
         };
-        let w_title = total_w - w_num - w_dur - w_album - 24.0;
+        let w_heart = 30.0;
+        let w_title = total_w - w_num - w_heart - w_dur - w_album - 24.0;
         ui.horizontal(|ui| {
             ui.add_sized(
                 [w_num, 18.0],
@@ -721,6 +954,7 @@ impl MintifyApp {
                         .halign(Align::LEFT),
                 );
             }
+            ui.add_space(w_heart);
             ui.add_sized(
                 [w_dur, 18.0],
                 egui::Label::new(RichText::new("⏱").color(theme::secondary())),
@@ -729,6 +963,8 @@ impl MintifyApp {
         ui.separator();
 
         let mut play: Option<usize> = None;
+        let mut cmds: Vec<Cmd> = Vec::new();
+        let mut nav = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, row_h, tracks.len(), |ui, range| {
@@ -737,7 +973,9 @@ impl MintifyApp {
                     let is_current = current_uri == Some(t.uri.as_str());
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(total_w - 12.0, row_h), Sense::click());
-                    if resp.hovered() {
+                    let row_hover = ui.rect_contains_pointer(rect);
+                    let liked = st.liked.contains(&t.uri);
+                    if row_hover {
                         ui.painter().rect_filled(rect, 4.0, theme::surface_hover());
                     }
                     let mut child = ui.new_child(
@@ -750,7 +988,7 @@ impl MintifyApp {
                     } else {
                         theme::text()
                     };
-                    let num = if resp.hovered() {
+                    let num = if row_hover {
                         "▶".to_string()
                     } else if is_current && st.playing {
                         "♫".to_string()
@@ -776,30 +1014,50 @@ impl MintifyApp {
                                 egui::Label::new(RichText::new(&t.name).color(name_color))
                                     .truncate(),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&t.artists)
-                                        .size(12.0)
-                                        .color(theme::secondary()),
-                                )
-                                .truncate(),
-                            );
+                            if let Some(a) = artist_links(ui, t, 12.0) {
+                                cmds.push(Cmd::OpenArtist {
+                                    id: a.id,
+                                    name: a.name,
+                                });
+                                nav = true;
+                            }
                         },
                     );
                     if layout.show_album_column {
                         child.allocate_ui_with_layout(
                             egui::vec2(w_album, row_h - 8.0),
                             Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&t.album).color(theme::secondary()),
-                                    )
-                                    .truncate(),
-                                );
+                            |ui| match &t.album_id {
+                                Some(id) => {
+                                    let clip = ui.max_rect().intersect(ui.clip_rect());
+                                    ui.set_clip_rect(clip);
+                                    if link_label(ui, &t.album, 14.0, theme::secondary()).clicked()
+                                    {
+                                        cmds.push(Cmd::OpenAlbum(id.clone()));
+                                        nav = true;
+                                    }
+                                }
+                                None => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&t.album).color(theme::secondary()),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                             },
                         );
                     }
+                    // heart: always visible when liked, otherwise on hover
+                    child.allocate_ui_with_layout(
+                        egui::vec2(w_heart, row_h - 8.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if (liked || row_hover) && heart_button(ui, liked, 16.0).clicked() {
+                                cmds.push(Cmd::SetLiked(t.uri.clone(), !liked));
+                            }
+                        },
+                    );
                     child.add_sized(
                         [w_dur, row_h - 8.0],
                         egui::Label::new(
@@ -815,10 +1073,17 @@ impl MintifyApp {
                     if resp.double_clicked() || (resp.clicked() && on_number) {
                         play = Some(i);
                     }
+                    resp.context_menu(|ui| track_menu(ui, st, t, &mut cmds, &mut nav));
                 }
             });
         if let Some(i) = play {
             self.send(Cmd::Play(tracks.to_vec(), i, context));
+        }
+        for c in cmds {
+            self.send(c);
+        }
+        if nav {
+            self.page = Page::List;
         }
     }
 
@@ -916,22 +1181,67 @@ impl MintifyApp {
                 self.page = Page::Settings;
             }
         } else if let Some(t) = &st.now {
+            let mut cmds: Vec<Cmd> = Vec::new();
+            let mut nav = false;
             cover(
                 &mut lui,
                 t.cover_small.as_deref().or(t.cover.as_deref()),
                 56.0,
             );
-            lui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(&t.name).strong()).truncate());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&t.artists)
-                            .size(12.0)
-                            .color(theme::secondary()),
-                    )
-                    .truncate(),
-                );
-            });
+            // text gets what's left after cover and the two buttons
+            let text_w = (left.width() - 56.0 - 90.0).max(60.0);
+            lui.allocate_ui_with_layout(
+                egui::vec2(text_w, 56.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.add_space(8.0);
+                    let clip = ui.max_rect().intersect(ui.clip_rect());
+                    ui.set_clip_rect(clip);
+                    match &t.album_id {
+                        Some(id) => {
+                            let title = link_label(ui, &t.name, 14.0, theme::text())
+                                .on_hover_text("Zum Album");
+                            if title.clicked() {
+                                cmds.push(Cmd::OpenAlbum(id.clone()));
+                                nav = true;
+                            }
+                        }
+                        None => {
+                            ui.add(egui::Label::new(RichText::new(&t.name).strong()).truncate());
+                        }
+                    }
+                    if let Some(a) = artist_links(ui, t, 12.0) {
+                        cmds.push(Cmd::OpenArtist {
+                            id: a.id,
+                            name: a.name,
+                        });
+                        nav = true;
+                    }
+                },
+            );
+            let liked = st.liked.contains(&t.uri);
+            if heart_button(&mut lui, liked, 18.0).clicked() {
+                cmds.push(Cmd::SetLiked(t.uri.clone(), !liked));
+            }
+            lui.menu_button(
+                RichText::new("+").size(18.0).color(theme::secondary()),
+                |ui| {
+                    ui.label(RichText::new("Zur Playlist hinzufügen").strong());
+                    ui.separator();
+                    playlist_picker(ui, st, &t.uri, &mut cmds);
+                },
+            )
+            .response
+            .on_hover_text("Zur Playlist hinzufügen");
+            for c in cmds {
+                self.send(c);
+            }
+            if nav {
+                self.page = Page::List;
+                if self.mini {
+                    self.set_mini(ctx, false);
+                }
+            }
         }
 
         // center: controls + progress, aligned together

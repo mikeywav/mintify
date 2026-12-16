@@ -18,6 +18,9 @@ const WEB_SCOPES: &[&str] = &[
     "playlist-read-private",
     "playlist-read-collaborative",
     "user-library-read",
+    "user-library-modify",
+    "playlist-modify-public",
+    "playlist-modify-private",
 ];
 const SCOPES: &[&str] = &[
     "streaming",
@@ -47,7 +50,8 @@ fn token_file() -> PathBuf {
 }
 
 fn web_token_file() -> PathBuf {
-    config_dir().join("webtoken2.json")
+    // bumped when the scopes change, so the next start asks for a fresh login once
+    config_dir().join("webtoken3.json")
 }
 
 fn config_file() -> PathBuf {
@@ -135,7 +139,9 @@ async fn login_with(client: &OAuthClient, file: PathBuf) -> Result<OAuthToken> {
                 return Ok(t);
             }
             Err(e) => {
-                crate::applog::log(format!("Stored login no longer valid, logging in again: {e}"));
+                crate::applog::log(format!(
+                    "Stored login no longer valid, logging in again: {e}"
+                ));
                 let _ = std::fs::remove_file(&file);
             }
         }
@@ -156,11 +162,17 @@ pub enum RefreshError {
     Temporary(String),
 }
 
-pub async fn refresh(client: &OAuthClient, old: &OAuthToken) -> std::result::Result<OAuthToken, RefreshError> {
+pub async fn refresh(
+    client: &OAuthClient,
+    old: &OAuthToken,
+) -> std::result::Result<OAuthToken, RefreshError> {
     refresh_with(client, old, token_file()).await
 }
 
-pub async fn web_refresh(client: &OAuthClient, old: &OAuthToken) -> std::result::Result<OAuthToken, RefreshError> {
+pub async fn web_refresh(
+    client: &OAuthClient,
+    old: &OAuthToken,
+) -> std::result::Result<OAuthToken, RefreshError> {
     refresh_with(client, old, web_token_file()).await
 }
 
@@ -190,7 +202,10 @@ async fn refresh_with(
             }
             Err(e) => {
                 last = e.to_string();
-                crate::applog::log(format!("Token refresh failed (attempt {}): {last}", attempt + 1));
+                crate::applog::log(format!(
+                    "Token refresh failed (attempt {}): {last}",
+                    attempt + 1
+                ));
                 let lower = last.to_lowercase();
                 if lower.contains("invalid_grant")
                     || lower.contains("invalid_request")

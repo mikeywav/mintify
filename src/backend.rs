@@ -1,7 +1,7 @@
 //! Runs on its own thread with tokio: login, API calls and controlling
 //! Spotify's Soloist player, which does the actual playback.
 
-use crate::api::{Api, PlaylistInfo, TrackInfo, BASE};
+use crate::api::{AlbumInfo, Api, ArtistRef, PlaylistInfo, TrackInfo, BASE};
 use crate::auth;
 use crate::soloist::{self, Event, Soloist};
 use anyhow::{anyhow, Result};
@@ -9,6 +9,7 @@ use eframe::egui;
 use librespot::core::{authentication::Credentials, config::SessionConfig, session::Session};
 use librespot_oauth::{OAuthClient, OAuthToken};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -52,6 +53,8 @@ pub enum ViewKind {
     Home,
     Playlist(String),
     Liked,
+    Artist(String),
+    Album(String),
 }
 
 pub struct View {
@@ -60,6 +63,8 @@ pub struct View {
     pub subtitle: String,
     pub cover: Option<String>,
     pub tracks: Vec<TrackInfo>,
+    /// Albums and singles on an artist page
+    pub albums: Vec<AlbumInfo>,
     pub loading: bool,
 }
 
@@ -67,7 +72,12 @@ pub struct State {
     pub status: Status,
     pub solo: SoloStatus,
     pub user: String,
+    pub user_id: String,
     pub playlists: Vec<PlaylistInfo>,
+    /// URIs that are in "Lieblingssongs"
+    pub liked: HashSet<String>,
+    /// URIs whose liked state we already asked Spotify about
+    pub liked_known: HashSet<String>,
     pub playlists_loaded: bool,
     pub view: View,
     pub search_results: Vec<TrackInfo>,
@@ -80,6 +90,8 @@ pub struct State {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub error: Option<String>,
+    /// Short success message ("Zu Playlist hinzugefügt")
+    pub notice: Option<String>,
     /// Bumped whenever the track or play/pause changes (for the media controls)
     pub change_counter: u64,
 }
@@ -90,7 +102,10 @@ impl State {
             status: Status::LoggingIn,
             solo: SoloStatus::Starting,
             user: String::new(),
+            user_id: String::new(),
             playlists: Vec::new(),
+            liked: HashSet::new(),
+            liked_known: HashSet::new(),
             playlists_loaded: false,
             view: View {
                 kind: ViewKind::Home,
@@ -98,6 +113,7 @@ impl State {
                 subtitle: String::new(),
                 cover: None,
                 tracks: Vec::new(),
+                albums: Vec::new(),
                 loading: false,
             },
             search_results: Vec::new(),
@@ -110,6 +126,7 @@ impl State {
             shuffle: false,
             repeat: Repeat::Off,
             error: None,
+            notice: None,
             change_counter: 0,
         }
     }
@@ -146,6 +163,15 @@ pub enum Cmd {
     ReinstallSoloist,
     Retry,
     Logout,
+    /// Artist page. ID may be empty, then the artist is looked up by name.
+    OpenArtist {
+        id: String,
+        name: String,
+    },
+    OpenAlbum(String),
+    SetLiked(String, bool),
+    /// Playlist ID, track URIs
+    AddToPlaylist(String, Vec<String>),
 }
 
 fn update(shared: &Shared, ctx: &egui::Context, f: impl FnOnce(&mut State)) {
@@ -293,6 +319,8 @@ async fn run(rx: &mut UnboundedReceiver<Cmd>, ctx: &egui::Context, shared: &Shar
                         s.playing = false;
                         s.pos_started = None;
                         s.playlists.clear();
+                        s.liked.clear();
+                        s.liked_known.clear();
                         s.user.clear();
                         s.error = None;
                     });
@@ -307,6 +335,42 @@ async fn run(rx: &mut UnboundedReceiver<Cmd>, ctx: &egui::Context, shared: &Shar
             },
             _ = tick.tick() => eng.maintain().await?,
         }
+    }
+}
+
+fn view_uris(shared: &Shared) -> Vec<String> {
+    shared
+        .lock()
+        .map(|s| s.view.tracks.iter().map(|t| t.uri.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Asks Spotify which of these tracks are liked (only the ones we don't know yet).
+async fn check_liked(api: &Api, shared: &Shared, ctx: &egui::Context, uris: Vec<String>) {
+    let todo: Vec<String> = {
+        let Ok(s) = shared.lock() else { return };
+        let mut seen = HashSet::new();
+        uris.into_iter()
+            .filter(|u| u.starts_with("spotify:track:") && !s.liked_known.contains(u))
+            .filter(|u| seen.insert(u.clone()))
+            .take(400)
+            .collect()
+    };
+    if todo.is_empty() {
+        return;
+    }
+    match api.saved(&todo).await {
+        Ok(flags) => update(shared, ctx, |s| {
+            for (uri, liked) in todo.iter().zip(flags) {
+                s.liked_known.insert(uri.clone());
+                if liked {
+                    s.liked.insert(uri.clone());
+                } else {
+                    s.liked.remove(uri);
+                }
+            }
+        }),
+        Err(e) => crate::applog::log(format!("Liked-Status: {e:#}")),
     }
 }
 
@@ -423,17 +487,41 @@ impl Engine {
         }
         let s = |v: &Value| v.as_str().map(str::to_string);
         let name = item.get("name").and_then(s).unwrap_or_default();
-        let artists = item
+        let mut artist_refs: Vec<ArtistRef> = item
             .get("artists")
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .filter_map(|x| x.get("name").and_then(Value::as_str).or(x.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .filter_map(|x| {
+                        let name = x.get("name").and_then(Value::as_str).or(x.as_str())?;
+                        let id = x
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| {
+                                x.get("uri")
+                                    .and_then(Value::as_str)
+                                    .and_then(|u| u.strip_prefix("spotify:artist:"))
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default();
+                        Some(ArtistRef {
+                            id,
+                            name: name.to_string(),
+                        })
+                    })
+                    .collect()
             })
-            .or_else(|| item.get("artist").and_then(s))
             .unwrap_or_default();
+        if artist_refs.is_empty() {
+            if let Some(name) = item.get("artist").and_then(s) {
+                artist_refs.push(ArtistRef {
+                    id: String::new(),
+                    name,
+                });
+            }
+        }
+        let artists = crate::api::join_names(&artist_refs);
         let album = item
             .get("album")
             .and_then(|a| {
@@ -462,11 +550,17 @@ impl Engine {
             .or_else(|| item.get("duration"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32;
+        let album_id = item
+            .get("album")
+            .and_then(|a| a.get("id").and_then(Value::as_str))
+            .map(str::to_string);
         Some(TrackInfo {
             uri,
             name,
             artists,
+            artist_refs,
             album,
+            album_id,
             cover,
             cover_small,
             duration_ms,
@@ -476,6 +570,8 @@ impl Engine {
     /// Soloist sometimes only sends the track ID (e.g. for tracks queued from another
     /// device). Fetch the missing name/cover/length in the background.
     fn complete_track(&self, t: &TrackInfo) {
+        // heart in the player bar
+        self.check_liked(vec![t.uri.clone()]);
         if !t.name.is_empty() && t.duration_ms > 0 {
             return;
         }
@@ -668,7 +764,10 @@ impl Engine {
         tokio::spawn(async move {
             crate::applog::log("Lade Profil + Playlists");
             match api.me().await {
-                Ok(name) => update(&shared, &ctx, |s| s.user = name),
+                Ok((name, id)) => update(&shared, &ctx, |s| {
+                    s.user = name;
+                    s.user_id = id;
+                }),
                 Err(e) => crate::applog::log(format!("Profil: {e:#}")),
             }
             match api.playlists().await {
@@ -698,6 +797,7 @@ impl Engine {
                 subtitle,
                 cover,
                 tracks: Vec::new(),
+                albums: Vec::new(),
                 loading: true,
             }
         });
@@ -719,7 +819,8 @@ impl Engine {
                     }
                 },
                 ViewKind::Liked => api.liked().await,
-                ViewKind::Home => Ok(Vec::new()),
+                // these have their own loaders (open_artist / open_album)
+                ViewKind::Home | ViewKind::Artist(_) | ViewKind::Album(_) => Ok(Vec::new()),
             };
             update(&shared, &ctx, |s| {
                 // only apply if the user hasn't clicked somewhere else in the meantime
@@ -728,13 +829,204 @@ impl Engine {
                 }
                 s.view.loading = false;
                 match result {
-                    Ok(t) => s.view.tracks = t,
+                    Ok(t) => {
+                        if kind == ViewKind::Liked {
+                            for track in &t {
+                                s.liked.insert(track.uri.clone());
+                                s.liked_known.insert(track.uri.clone());
+                            }
+                        }
+                        s.view.tracks = t;
+                    }
                     Err(e) => {
                         crate::applog::log(format!("Titel laden: {e:#}"));
                         s.error = Some(format!("Titel laden: {e:#}"))
                     }
                 }
             });
+            let uris = view_uris(&shared);
+            check_liked(&api, &shared, &ctx, uris).await;
+        });
+    }
+
+    /// Artist page: popular tracks + albums. Without an ID the artist is searched by name.
+    fn open_artist(&self, id: String, name: String) {
+        self.set(|s| {
+            s.view = View {
+                kind: ViewKind::Artist(id.clone()),
+                title: name.clone(),
+                subtitle: "Künstler".into(),
+                cover: None,
+                tracks: Vec::new(),
+                albums: Vec::new(),
+                loading: true,
+            }
+        });
+        let api = self.api.clone();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let started_as = ViewKind::Artist(id.clone());
+            let id = if id.is_empty() {
+                match api.find_artist(&name).await {
+                    Ok(Some(found)) => found,
+                    other => {
+                        if let Err(e) = other {
+                            crate::applog::log(format!("Künstlersuche: {e:#}"));
+                        }
+                        update(&shared, &ctx, |s| {
+                            if s.view.kind == started_as {
+                                s.view.loading = false;
+                                s.error = Some(format!("Künstler „{name}“ nicht gefunden"));
+                            }
+                        });
+                        return;
+                    }
+                }
+            } else {
+                id
+            };
+            let result = api.artist(&id).await;
+            update(&shared, &ctx, |s| {
+                if s.view.kind != started_as {
+                    return;
+                }
+                s.view.loading = false;
+                match result {
+                    Ok(page) => {
+                        s.view.kind = ViewKind::Artist(id.clone());
+                        s.view.title = page.name;
+                        s.view.cover = page.image;
+                        s.view.subtitle = if page.top.is_empty() {
+                            "Künstler".into()
+                        } else {
+                            "Künstler · Beliebt".into()
+                        };
+                        s.view.tracks = page.top;
+                        s.view.albums = page.albums;
+                    }
+                    Err(e) => {
+                        crate::applog::log(format!("Künstler laden: {e:#}"));
+                        s.error = Some(format!("Künstler laden: {e:#}"));
+                    }
+                }
+            });
+            let uris = view_uris(&shared);
+            check_liked(&api, &shared, &ctx, uris).await;
+        });
+    }
+
+    fn open_album(&self, id: String) {
+        self.set(|s| {
+            s.view = View {
+                kind: ViewKind::Album(id.clone()),
+                title: "Album".into(),
+                subtitle: String::new(),
+                cover: None,
+                tracks: Vec::new(),
+                albums: Vec::new(),
+                loading: true,
+            }
+        });
+        let api = self.api.clone();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let kind = ViewKind::Album(id.clone());
+            let result = api.album(&id).await;
+            update(&shared, &ctx, |s| {
+                if s.view.kind != kind {
+                    return;
+                }
+                s.view.loading = false;
+                match result {
+                    Ok(page) => {
+                        s.view.title = page.name;
+                        s.view.subtitle = format!("{} · {} Titel", page.artists, page.tracks.len());
+                        s.view.cover = page.cover;
+                        s.view.tracks = page.tracks;
+                    }
+                    Err(e) => {
+                        crate::applog::log(format!("Album laden: {e:#}"));
+                        s.error = Some(format!("Album laden: {e:#}"));
+                    }
+                }
+            });
+            let uris = view_uris(&shared);
+            check_liked(&api, &shared, &ctx, uris).await;
+        });
+    }
+
+    fn check_liked(&self, uris: Vec<String>) {
+        let api = self.api.clone();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move { check_liked(&api, &shared, &ctx, uris).await });
+    }
+
+    fn set_liked(&self, uri: String, like: bool) {
+        // show it right away, undo if Spotify says no
+        self.set(|s| {
+            if like {
+                s.liked.insert(uri.clone());
+            } else {
+                s.liked.remove(&uri);
+            }
+            s.liked_known.insert(uri.clone());
+        });
+        let api = self.api.clone();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let uris = [uri.clone()];
+            let r = if like {
+                api.save(&uris).await
+            } else {
+                api.unsave(&uris).await
+            };
+            if let Err(e) = r {
+                crate::applog::log(format!("Liken: {e:#}"));
+                update(&shared, &ctx, |s| {
+                    if like {
+                        s.liked.remove(&uri);
+                    } else {
+                        s.liked.insert(uri.clone());
+                    }
+                    s.error = Some(format!("Liken: {e:#}"));
+                });
+            }
+        });
+    }
+
+    fn add_to_playlist(&self, playlist_id: String, uris: Vec<String>) {
+        let api = self.api.clone();
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let name = shared
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.playlists
+                        .iter()
+                        .find(|p| p.id == playlist_id)
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| "Playlist".into());
+            match api.add_to_playlist(&playlist_id, &uris).await {
+                Ok(()) => update(&shared, &ctx, |s| {
+                    if let Some(p) = s.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                        p.total += uris.len() as u32;
+                    }
+                    s.notice = Some(format!("Zu „{name}“ hinzugefügt"));
+                }),
+                Err(e) => {
+                    crate::applog::log(format!("Zur Playlist: {e:#}"));
+                    update(&shared, &ctx, |s| {
+                        s.error = Some(format!("Zu „{name}“ hinzufügen: {e:#}"))
+                    });
+                }
+            }
         });
     }
 
@@ -848,6 +1140,10 @@ impl Engine {
                 let ctx = self.ctx.clone();
                 tokio::spawn(async move {
                     let r = api.search(&q).await;
+                    let uris: Vec<String> = match &r {
+                        Ok(t) => t.iter().map(|t| t.uri.clone()).collect(),
+                        Err(_) => Vec::new(),
+                    };
                     update(&shared, &ctx, |s| {
                         s.searching = false;
                         match r {
@@ -855,9 +1151,14 @@ impl Engine {
                             Err(e) => s.error = Some(format!("Suche: {e:#}")),
                         }
                     });
+                    check_liked(&api, &shared, &ctx, uris).await;
                 });
             }
             Cmd::Play(tracks, index, context) => self.play(tracks, index, context).await,
+            Cmd::OpenArtist { id, name } => self.open_artist(id, name),
+            Cmd::OpenAlbum(id) => self.open_album(id),
+            Cmd::SetLiked(uri, like) => self.set_liked(uri, like),
+            Cmd::AddToPlaylist(id, uris) => self.add_to_playlist(id, uris),
             Cmd::TogglePause => {
                 let playing = self.shared.lock().map(|s| s.playing).unwrap_or(false);
                 if let Some(solo) = self.solo_or_error() {
@@ -961,12 +1262,16 @@ impl Engine {
                 Ok(t) => self.token = t,
                 Err(auth::RefreshError::Expired(e)) => {
                     crate::applog::log(format!("Login expired: {e}"));
-                    return Err(anyhow!("Deine Spotify-Anmeldung ist abgelaufen. Bitte melde dich neu an."));
+                    return Err(anyhow!(
+                        "Deine Spotify-Anmeldung ist abgelaufen. Bitte melde dich neu an."
+                    ));
                 }
                 Err(auth::RefreshError::Temporary(e)) => {
                     // only bother the user once the token is really dead
                     if self.token.expires_at <= Instant::now() {
-                        self.error("Keine Verbindung zu Spotify – versuche es gleich nochmal …".into());
+                        self.error(
+                            "Keine Verbindung zu Spotify – versuche es gleich nochmal …".into(),
+                        );
                     }
                     crate::applog::log(format!("Refresh postponed: {e}"));
                 }
@@ -985,11 +1290,15 @@ impl Engine {
                 }
                 Err(auth::RefreshError::Expired(e)) => {
                     crate::applog::log(format!("Web login expired: {e}"));
-                    return Err(anyhow!("Deine Spotify-Anmeldung ist abgelaufen. Bitte melde dich neu an."));
+                    return Err(anyhow!(
+                        "Deine Spotify-Anmeldung ist abgelaufen. Bitte melde dich neu an."
+                    ));
                 }
                 Err(auth::RefreshError::Temporary(e)) => {
                     if self.web_token.expires_at <= Instant::now() {
-                        self.error("Keine Verbindung zu Spotify – versuche es gleich nochmal …".into());
+                        self.error(
+                            "Keine Verbindung zu Spotify – versuche es gleich nochmal …".into(),
+                        );
                     }
                     crate::applog::log(format!("Web refresh postponed: {e}"));
                 }
