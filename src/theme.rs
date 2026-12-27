@@ -313,6 +313,10 @@ pub struct Layout {
     /// Max width of the progress bar in the player bar
     pub progress_width: f32,
     pub ui_scale: f32,
+    /// Fades, page transitions, heart pop, lyrics scrolling
+    pub animations: bool,
+    /// 1.0 = normal, 2.0 = twice as fast
+    pub anim_speed: f32,
 }
 
 impl Default for Layout {
@@ -327,6 +331,8 @@ impl Default for Layout {
             controls_align: "center".into(),
             progress_width: 560.0,
             ui_scale: 1.0,
+            animations: true,
+            anim_speed: 1.0,
         }
     }
 }
@@ -360,6 +366,39 @@ pub fn save_appearance(a: &Appearance) {
 // Active palette
 
 static ACTIVE: RwLock<Option<Palette>> = RwLock::new(None);
+
+// Animations
+
+static ANIM: RwLock<(bool, f32)> = RwLock::new((true, 1.0));
+
+/// Turns animations on/off and sets their speed (also for egui's own hover fades)
+pub fn set_animation(ctx: &egui::Context, on: bool, speed: f32) {
+    let speed = speed.clamp(0.25, 4.0);
+    if let Ok(mut a) = ANIM.write() {
+        *a = (on, speed);
+    }
+    ctx.style_mut(|s| s.animation_time = if on { 0.12 / speed } else { 0.0 });
+}
+
+/// Duration for an animation that takes `base` seconds at normal speed
+pub fn anim(base: f32) -> f32 {
+    let (on, speed) = ANIM.read().map(|a| *a).unwrap_or((true, 1.0));
+    if on {
+        base / speed
+    } else {
+        0.001
+    }
+}
+
+pub fn animations_on() -> bool {
+    ANIM.read().map(|a| a.0).unwrap_or(true)
+}
+
+/// Smooth slow-down at the end (0..1 -> 0..1)
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
 
 pub fn palette() -> Palette {
     ACTIVE

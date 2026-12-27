@@ -16,6 +16,13 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 pub type Shared = Arc<Mutex<State>>;
 
+#[derive(Clone)]
+pub struct LyricsState {
+    pub uri: String,
+    pub loading: bool,
+    pub data: Option<crate::lyrics::Lyrics>,
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Status {
     /// No client ID set up yet
@@ -90,6 +97,8 @@ pub struct State {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub error: Option<String>,
+    /// Lyrics of the track they belong to (`uri`), loaded when the lyrics page opens
+    pub lyrics: Option<LyricsState>,
     /// Short success message ("Zu Playlist hinzugefügt")
     pub notice: Option<String>,
     /// Bumped whenever the track or play/pause changes (for the media controls)
@@ -127,6 +136,7 @@ impl State {
             repeat: Repeat::Off,
             error: None,
             notice: None,
+            lyrics: None,
             change_counter: 0,
         }
     }
@@ -170,6 +180,8 @@ pub enum Cmd {
     },
     OpenAlbum(String),
     SetLiked(String, bool),
+    /// Load lyrics for this track
+    Lyrics(TrackInfo),
     /// Playlist ID, track URIs
     AddToPlaylist(String, Vec<String>),
 }
@@ -1158,6 +1170,27 @@ impl Engine {
             Cmd::OpenArtist { id, name } => self.open_artist(id, name),
             Cmd::OpenAlbum(id) => self.open_album(id),
             Cmd::SetLiked(uri, like) => self.set_liked(uri, like),
+            Cmd::Lyrics(t) => {
+                let uri = t.uri.clone();
+                self.set(|s| {
+                    s.lyrics = Some(LyricsState {
+                        uri: uri.clone(),
+                        loading: true,
+                        data: None,
+                    })
+                });
+                let shared = self.shared.clone();
+                let ctx = self.ctx.clone();
+                tokio::spawn(async move {
+                    let lyrics = crate::lyrics::fetch(&t).await;
+                    update(&shared, &ctx, |s| {
+                        if let Some(l) = s.lyrics.as_mut().filter(|l| l.uri == uri) {
+                            l.loading = false;
+                            l.data = Some(lyrics);
+                        }
+                    });
+                });
+            }
             Cmd::AddToPlaylist(id, uris) => self.add_to_playlist(id, uris),
             Cmd::TogglePause => {
                 let playing = self.shared.lock().map(|s| s.playing).unwrap_or(false);

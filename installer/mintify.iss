@@ -2,7 +2,7 @@
 ; build with installer\build-installer.ps1
 
 #define MyAppName "Mintify"
-#define MyAppVersion "0.1.4"
+#define MyAppVersion "0.1.6"
 #define MyAppPublisher "mikey.wav"
 #define MyAppURL "https://github.com/mikeywav/"
 #define MyAppExeName "mintify.exe"
@@ -63,6 +63,8 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: au
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+; updates from inside Mintify run the installer silently: start Mintify again afterwards
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 ; stop Mintify and the Soloist it started (leaves Spotifast's Soloist alone)

@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Page {
     List,
     Search,
     Settings,
+    Lyrics,
 }
 
 pub struct MintifyApp {
@@ -41,6 +42,31 @@ pub struct MintifyApp {
     banner: Option<(String, Instant)>,
     /// Same for success messages
     notice: Option<(String, Instant)>,
+    /// Page to go back to when the lyrics are closed
+    prev_page: Page,
+    /// What's shown in the main area and since when (for the fade-in)
+    transition: (u64, Instant),
+    /// Current track and since when (cover fade-in)
+    cover_anim: (String, Instant),
+    lyrics: LyricsUi,
+    updater: crate::update::Updater,
+    /// "Später" pressed for this version in this session
+    update_dismissed: Option<String>,
+    update_auto: bool,
+}
+
+/// Scroll state of the lyrics page
+#[derive(Default)]
+struct LyricsUi {
+    /// Track we asked lyrics for
+    requested: String,
+    /// Animated scroll position (follows the active line)
+    scroll: f32,
+    /// Extra offset from the mouse wheel, fades back after a few seconds
+    user_offset: f32,
+    user_at: Option<Instant>,
+    /// Word-wrapped lines: (track, width, rows per line)
+    rows: Option<(String, f32, Vec<Vec<String>>)>,
 }
 
 fn window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
@@ -59,6 +85,11 @@ impl MintifyApp {
         let appearance = theme::load_appearance();
         let palette = theme::resolve(&appearance);
         theme::apply(&cc.egui_ctx, &palette, appearance.layout.ui_scale);
+        theme::set_animation(
+            &cc.egui_ctx,
+            appearance.layout.animations,
+            appearance.layout.anim_speed,
+        );
 
         let shared: Shared = Arc::new(Mutex::new(State::new()));
         let tx = backend::spawn(cc.egui_ctx.clone(), shared.clone());
@@ -103,6 +134,13 @@ impl MintifyApp {
             hwnd,
             banner: None,
             notice: None,
+            prev_page: Page::List,
+            transition: (0, Instant::now()),
+            cover_anim: (String::new(), Instant::now()),
+            lyrics: LyricsUi::default(),
+            updater: crate::update::spawn(cc.egui_ctx.clone()),
+            update_dismissed: None,
+            update_auto: crate::update::load_settings().auto,
         }
     }
 
@@ -203,15 +241,30 @@ fn artist_links(ui: &mut egui::Ui, t: &TrackInfo, size: f32) -> Option<ArtistRef
     clicked
 }
 
-/// Heart for liking a track
-fn heart_button(ui: &mut egui::Ui, liked: bool, size: f32) -> egui::Response {
+/// Heart for liking a track. Pops up briefly when the state changes.
+fn heart_button(ui: &mut egui::Ui, key: &str, liked: bool, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size * 1.5), Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(egui::Id::new(("heart", key)), liked, theme::anim(0.3));
+    // 0 -> 1 -> 0 while the animation runs
+    let pop = 4.0 * t * (1.0 - t);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::anim(0.12));
     let (text, color) = if liked {
         ("♥", theme::accent())
     } else {
-        ("♡", theme::secondary())
+        ("♡", theme::secondary().lerp_to_gamma(theme::text(), hover))
     };
-    ui.add(egui::Button::new(RichText::new(text).size(size).color(color)).frame(false))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(size * (1.0 + 0.45 * pop + 0.08 * hover)),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if liked {
             "Aus Lieblingssongs entfernen"
         } else {
@@ -290,6 +343,35 @@ fn fmt_time(ms: u32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// Splits a lyrics line into rows that fit `width`
+fn wrap_words(painter: &egui::Painter, text: &str, font: &egui::FontId, width: f32) -> Vec<String> {
+    let measure = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if row.is_empty() {
+            word.to_string()
+        } else {
+            format!("{row} {word}")
+        };
+        if !row.is_empty() && measure(&candidate) > width {
+            rows.push(std::mem::take(&mut row));
+            row = word.to_string();
+        } else {
+            row = candidate;
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 fn cover(ui: &mut egui::Ui, url: Option<&str>, size: f32) {
     cover_rounded(ui, url, size, 4.0);
 }
@@ -331,29 +413,31 @@ fn icon_button(ui: &mut egui::Ui, text: &str, size: f32, active: bool) -> egui::
 
 fn play_button(ui: &mut egui::Ui, playing: bool, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let fill = if resp.hovered() {
-        theme::accent_hover()
-    } else {
-        theme::accent()
-    };
-    ui.painter().circle_filled(rect.center(), size / 2.0, fill);
+    let ctx = ui.ctx().clone();
+    let hover =
+        ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::anim(0.12));
+    // 0 = play triangle, 1 = pause bars, morphs in between
+    let m = ctx.animate_bool_with_time(resp.id.with("morph"), playing, theme::anim(0.2));
+    let fill = theme::accent().lerp_to_gamma(theme::accent_hover(), hover);
+    let radius = size / 2.0 * (1.0 + 0.05 * hover);
+    ui.painter().circle_filled(rect.center(), radius, fill);
     let c = rect.center();
     let r = size * 0.22;
-    if playing {
-        let w = r * 0.35;
-        for dx in [-r * 0.45, r * 0.45] {
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(c + egui::vec2(dx, 0.0), egui::vec2(w, r * 1.7)),
-                1.0,
-                theme::on_accent(),
-            );
-        }
-    } else {
-        let pts = vec![
-            c + egui::vec2(-r * 0.6, -r),
-            c + egui::vec2(r, 0.0),
-            c + egui::vec2(-r * 0.6, r),
-        ];
+    // triangle cut into two quads, so each half can turn into one bar
+    let play_l = [(-0.6, -1.0), (0.2, -0.55), (0.2, 0.55), (-0.6, 1.0)];
+    let play_r = [(0.2, -0.55), (1.0, 0.0), (1.0, 0.0), (0.2, 0.55)];
+    let pause_l = [(-0.62, -0.85), (-0.18, -0.85), (-0.18, 0.85), (-0.62, 0.85)];
+    let pause_r = [(0.18, -0.85), (0.62, -0.85), (0.62, 0.85), (0.18, 0.85)];
+    for (a, b) in [(play_l, pause_l), (play_r, pause_r)] {
+        let pts: Vec<egui::Pos2> = a
+            .iter()
+            .zip(b.iter())
+            .map(|(p, q)| {
+                let x = p.0 + (q.0 - p.0) * m;
+                let y = p.1 + (q.1 - p.1) * m;
+                c + egui::vec2(x * r, y * r)
+            })
+            .collect();
         ui.painter().add(egui::Shape::convex_polygon(
             pts,
             theme::on_accent(),
@@ -440,13 +524,40 @@ impl eframe::App for MintifyApp {
             )
             .show(ctx, |ui| self.sidebar(ui, &st));
 
+        // fade + slide in whenever the page or the opened list changes
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.page as u8).hash(&mut h);
+            if self.page == Page::List {
+                st.view.title.hash(&mut h);
+                st.view.loading.hash(&mut h);
+            }
+            h.finish()
+        };
+        if key != self.transition.0 {
+            self.transition = (key, Instant::now());
+        }
+        let fade_t = self.transition.1.elapsed().as_secs_f32() / theme::anim(0.22);
+        let fade = theme::ease_out(fade_t);
+        if fade_t < 1.0 {
+            ctx.request_repaint();
+        }
+        let lyrics_page = self.page == Page::Lyrics;
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::window())
-                    .inner_margin(egui::Margin::same(20)),
+                    .inner_margin(egui::Margin::same(if lyrics_page { 0 } else { 20 })),
             )
             .show(ctx, |ui| {
+                ui.multiply_opacity(fade);
+                if lyrics_page {
+                    self.lyrics_view(ui, ctx, &st);
+                    return;
+                }
+                ui.add_space((1.0 - fade) * 14.0);
                 // keep the banner for 8s, then clear it on its own
                 let mut visible_error = None;
                 if let Some(err) = &st.error {
@@ -502,8 +613,11 @@ impl eframe::App for MintifyApp {
                     Page::List => self.list_view(ui, &st),
                     Page::Search => self.search_view(ui, &st),
                     Page::Settings => self.settings_view(ui, ctx, &st),
+                    Page::Lyrics => {}
                 }
             });
+
+        self.update_popup(ctx);
 
         drop(st);
         if dismiss_notice {
@@ -750,9 +864,17 @@ impl MintifyApp {
                         })
                         .response
                         .interact(Sense::click());
-                    if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(resp.rect, 4.0, Color32::from_white_alpha(8));
+                    let hover_t = ui.ctx().animate_bool_with_time(
+                        egui::Id::new(("pl-hover", &p.id)),
+                        resp.hovered(),
+                        theme::anim(0.12),
+                    );
+                    if hover_t > 0.0 {
+                        ui.painter().rect_filled(
+                            resp.rect,
+                            4.0,
+                            Color32::from_white_alpha((10.0 * hover_t) as u8),
+                        );
                     }
                     if resp.clicked() {
                         self.page = Page::List;
@@ -975,8 +1097,17 @@ impl MintifyApp {
                         ui.allocate_exact_size(egui::vec2(total_w - 12.0, row_h), Sense::click());
                     let row_hover = ui.rect_contains_pointer(rect);
                     let liked = st.liked.contains(&t.uri);
-                    if row_hover {
-                        ui.painter().rect_filled(rect, 4.0, theme::surface_hover());
+                    let hover_t = ui.ctx().animate_bool_with_time(
+                        egui::Id::new(("row", &t.uri, i)),
+                        row_hover,
+                        theme::anim(0.12),
+                    );
+                    if hover_t > 0.0 {
+                        ui.painter().rect_filled(
+                            rect,
+                            4.0,
+                            theme::surface_hover().gamma_multiply(hover_t),
+                        );
                     }
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
@@ -1053,7 +1184,9 @@ impl MintifyApp {
                         egui::vec2(w_heart, row_h - 8.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            if (liked || row_hover) && heart_button(ui, liked, 16.0).clicked() {
+                            if (liked || row_hover)
+                                && heart_button(ui, &t.uri, liked, 16.0).clicked()
+                            {
                                 cmds.push(Cmd::SetLiked(t.uri.clone(), !liked));
                             }
                         },
@@ -1183,6 +1316,15 @@ impl MintifyApp {
         } else if let Some(t) = &st.now {
             let mut cmds: Vec<Cmd> = Vec::new();
             let mut nav = false;
+            // new song: cover and title fade in
+            if self.cover_anim.0 != t.uri {
+                self.cover_anim = (t.uri.clone(), Instant::now());
+            }
+            let ct = self.cover_anim.1.elapsed().as_secs_f32() / theme::anim(0.35);
+            if ct < 1.0 {
+                ctx.request_repaint();
+            }
+            lui.multiply_opacity(theme::ease_out(ct));
             cover(
                 &mut lui,
                 t.cover_small.as_deref().or(t.cover.as_deref()),
@@ -1220,7 +1362,7 @@ impl MintifyApp {
                 },
             );
             let liked = st.liked.contains(&t.uri);
-            if heart_button(&mut lui, liked, 18.0).clicked() {
+            if heart_button(&mut lui, &t.uri, liked, 18.0).clicked() {
                 cmds.push(Cmd::SetLiked(t.uri.clone(), !liked));
             }
             lui.menu_button(
@@ -1295,6 +1437,22 @@ impl MintifyApp {
         {
             self.set_mini(ctx, true);
         }
+        let on_lyrics = self.page == Page::Lyrics;
+        let lyrics_color = if on_lyrics {
+            theme::accent()
+        } else {
+            theme::text()
+        };
+        if rui
+            .add(
+                egui::Button::new(RichText::new("Lyrics").size(12.0).color(lyrics_color))
+                    .selected(on_lyrics),
+            )
+            .on_hover_text("Songtext")
+            .clicked()
+        {
+            self.toggle_lyrics();
+        }
         let mut vol = st.volume as f32;
         rui.spacing_mut().slider_width = 110.0;
         let resp = rui.add(
@@ -1309,6 +1467,425 @@ impl MintifyApp {
 
         // claim the space in the panel
         ui.allocate_rect(r, Sense::hover());
+    }
+
+    /// "Update available" window
+    fn update_popup(&mut self, ctx: &egui::Context) {
+        use crate::update::{Phase, UpdateCmd};
+        let (release, phase) = match self.updater.state.lock() {
+            Ok(s) => (s.available.clone(), s.phase.clone()),
+            Err(_) => return,
+        };
+        let Some(r) = release else { return };
+        if self.update_dismissed.as_deref() == Some(r.version.as_str()) {
+            return;
+        }
+        let mut cmd = None;
+        let mut later = false;
+        egui::Window::new("Update verfügbar")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Mintify {} ist da", r.version))
+                        .size(20.0)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                ui.label(
+                    RichText::new(format!("Installiert: {}", crate::update::CURRENT))
+                        .color(theme::secondary()),
+                );
+                if !r.notes.is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            ui.label(&r.notes);
+                        });
+                }
+                ui.add_space(10.0);
+                match &phase {
+                    Phase::Downloading(p) => {
+                        ui.add(
+                            egui::ProgressBar::new(*p)
+                                .show_percentage()
+                                .text("Lade Update herunter …"),
+                        );
+                        ui.label(
+                            RichText::new("Mintify startet danach automatisch neu.")
+                                .size(12.0)
+                                .color(theme::secondary()),
+                        );
+                    }
+                    _ => {
+                        if let Phase::Error(e) = &phase {
+                            ui.colored_label(theme::danger(), e);
+                        }
+                        ui.horizontal(|ui| {
+                            let label = if r.installer.is_some() {
+                                "Jetzt aktualisieren"
+                            } else {
+                                "Zur Download-Seite"
+                            };
+                            if ui
+                                .button(RichText::new(label).color(theme::accent()))
+                                .clicked()
+                            {
+                                cmd = Some(UpdateCmd::Install);
+                            }
+                            if ui.button("Später").clicked() {
+                                later = true;
+                            }
+                            if ui
+                                .button(RichText::new("Überspringen").color(theme::secondary()))
+                                .on_hover_text("Erst bei der nächsten Version wieder fragen")
+                                .clicked()
+                            {
+                                cmd = Some(UpdateCmd::Skip(r.version.clone()));
+                            }
+                        });
+                    }
+                }
+            });
+        if later {
+            self.update_dismissed = Some(r.version.clone());
+        }
+        if let Some(c) = cmd {
+            self.updater.send(c);
+        }
+    }
+
+    fn toggle_lyrics(&mut self) {
+        if self.page == Page::Lyrics {
+            self.page = self.prev_page;
+        } else {
+            self.prev_page = self.page;
+            self.page = Page::Lyrics;
+        }
+    }
+
+    /// Lyrics page: blurred cover in the background, active line lit up and
+    /// filled from left to right, smooth scrolling to the current line.
+    fn lyrics_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, st: &State) {
+        let rect = ui.max_rect();
+        ui.set_clip_rect(rect);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(12, 14, 13));
+
+        let Some(t) = st.now.clone() else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Gerade läuft nichts",
+                egui::FontId::proportional(22.0),
+                Color32::from_white_alpha(160),
+            );
+            return;
+        };
+
+        // background: the smallest cover stretched over everything. Linear
+        // filtering on a 64px image looks like a soft blur and costs nothing.
+        if let Some(url) = t.cover_small.as_deref().or(t.cover.as_deref()) {
+            let fade =
+                theme::ease_out(self.cover_anim.1.elapsed().as_secs_f32() / theme::anim(0.6));
+            let side = rect.width().max(rect.height()) * 1.25;
+            let square = egui::Rect::from_center_size(rect.center(), Vec2::splat(side));
+            egui::Image::new(url.to_string())
+                .tint(Color32::from_white_alpha((255.0 * fade) as u8))
+                .paint_at(ui, square);
+        }
+        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+        // darker towards the bottom, so the text stays readable
+        let mut mesh = egui::Mesh::default();
+        let clear = Color32::TRANSPARENT;
+        let dark = Color32::from_black_alpha(120);
+        mesh.colored_vertex(rect.left_top(), clear);
+        mesh.colored_vertex(rect.right_top(), clear);
+        mesh.colored_vertex(rect.right_bottom(), dark);
+        mesh.colored_vertex(rect.left_bottom(), dark);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+
+        // song in the corner
+        painter.text(
+            rect.left_top() + egui::vec2(28.0, 24.0),
+            egui::Align2::LEFT_TOP,
+            &t.name,
+            egui::FontId::proportional(18.0),
+            Color32::from_white_alpha(230),
+        );
+        painter.text(
+            rect.left_top() + egui::vec2(28.0, 48.0),
+            egui::Align2::LEFT_TOP,
+            &t.artists,
+            egui::FontId::proportional(14.0),
+            Color32::from_white_alpha(150),
+        );
+
+        // load the lyrics for the current song (once)
+        let state = st.lyrics.as_ref().filter(|l| l.uri == t.uri);
+        if state.is_none() && !t.name.is_empty() && self.lyrics.requested != t.uri {
+            self.lyrics.requested = t.uri.clone();
+            self.lyrics.scroll = 0.0;
+            self.lyrics.user_offset = 0.0;
+            self.lyrics.rows = None;
+            self.send(Cmd::Lyrics(t.clone()));
+        }
+        let message = |text: &str| {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(24.0),
+                Color32::from_white_alpha(190),
+            );
+        };
+        let lines = match state.and_then(|l| l.data.as_ref()) {
+            None => {
+                ui.put(
+                    egui::Rect::from_center_size(rect.center(), Vec2::splat(32.0)),
+                    egui::Spinner::new().size(32.0).color(Color32::WHITE),
+                );
+                return;
+            }
+            Some(crate::lyrics::Lyrics::NotFound) => {
+                message("Für diesen Song gibt es keine Lyrics.");
+                return;
+            }
+            Some(crate::lyrics::Lyrics::Instrumental) => {
+                message("♪  Instrumental");
+                return;
+            }
+            Some(crate::lyrics::Lyrics::Plain(text)) => {
+                self.plain_lyrics(ui, rect, text);
+                return;
+            }
+            Some(crate::lyrics::Lyrics::Synced(lines)) => lines,
+        };
+
+        // layout: one column, max 760px, word-wrapped by hand so every
+        // visual row is its own galley (needed for the fill effect)
+        let font = egui::FontId::proportional(30.0);
+        let row_h = 40.0;
+        let gap = 18.0;
+        let width = (rect.width() - 100.0).clamp(200.0, 760.0);
+        let left = rect.left() + ((rect.width() - width) / 2.0).max(40.0);
+        let up_to_date = matches!(&self.lyrics.rows, Some((uri, w, _)) if *uri == t.uri && (*w - width).abs() < 1.0);
+        if !up_to_date {
+            let rows = lines
+                .iter()
+                .map(|l| wrap_words(&painter, &l.text, &font, width))
+                .collect();
+            self.lyrics.rows = Some((t.uri.clone(), width, rows));
+        }
+        let rows = &self.lyrics.rows.as_ref().unwrap().2;
+
+        // y position of every line
+        let mut tops = Vec::with_capacity(lines.len());
+        let mut y = 0.0;
+        for (i, l) in lines.iter().enumerate() {
+            tops.push(y);
+            y += if l.text.is_empty() {
+                row_h
+            } else {
+                rows[i].len() as f32 * row_h
+            } + gap;
+        }
+
+        // which line is sung right now
+        let pos = st.position_ms().saturating_add(150);
+        let active = lines.iter().rposition(|l| l.time_ms <= pos);
+        let progress = |i: usize| -> f32 {
+            let start = lines[i].time_ms as f32;
+            let end = lines
+                .get(i + 1)
+                .map(|n| n.time_ms as f32)
+                .unwrap_or(start + 4000.0);
+            ((pos as f32 - start) / (end - start).max(1.0)).clamp(0.0, 1.0)
+        };
+
+        // smooth scroll: active line sits at ~35% of the height
+        let target = active.map(|i| tops[i]).unwrap_or(0.0) - rect.height() * 0.35 + 70.0;
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        let follow = if theme::animations_on() {
+            1.0 - (-dt * 7.0 * theme::anim(1.0).recip()).exp()
+        } else {
+            1.0
+        };
+        self.lyrics.scroll += (target - self.lyrics.scroll) * follow;
+
+        // mouse wheel: scroll freely, snaps back 3s after the last scroll
+        if ui.rect_contains_pointer(rect) {
+            let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 {
+                self.lyrics.user_offset -= wheel;
+                self.lyrics.user_at = Some(Instant::now());
+            }
+        }
+        let idle = self
+            .lyrics
+            .user_at
+            .map_or(true, |at| at.elapsed() > Duration::from_secs(3));
+        if idle {
+            self.lyrics.user_offset *= 1.0 - follow;
+        }
+        let moving =
+            (target - self.lyrics.scroll).abs() > 0.5 || self.lyrics.user_offset.abs() > 0.5;
+        if st.playing || moving {
+            // smooth fill and scrolling, only while this page is open
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        let scroll = self.lyrics.scroll + self.lyrics.user_offset;
+
+        let mut seek = None;
+        for (i, line) in lines.iter().enumerate() {
+            let top = rect.top() + 90.0 + tops[i] - scroll;
+            let height = if line.text.is_empty() {
+                row_h
+            } else {
+                rows[i].len() as f32 * row_h
+            };
+            if top + height < rect.top() || top > rect.bottom() {
+                continue;
+            }
+            let is_active = active == Some(i);
+            let a = ctx.animate_bool_with_time(
+                egui::Id::new(("lyric", &t.uri, i)),
+                is_active,
+                theme::anim(0.35),
+            );
+            let line_rect = egui::Rect::from_min_size(
+                egui::pos2(left - 12.0, top - 6.0),
+                egui::vec2(width + 24.0, height + 12.0),
+            );
+            let resp = ui
+                .interact(line_rect, egui::Id::new(("lyric-click", i)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() && !line.text.is_empty() {
+                painter.rect_filled(line_rect, 8.0, Color32::from_white_alpha(10));
+            }
+            if resp.clicked() {
+                seek = Some(line.time_ms);
+            }
+
+            // break: three dots that fill up and breathe
+            if line.text.is_empty() {
+                if a < 0.01 {
+                    continue;
+                }
+                let p = if is_active { progress(i) } else { 1.0 };
+                let breathe = 1.0 + 0.12 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
+                for d in 0..3 {
+                    let lit = ((p * 3.0) - d as f32).clamp(0.0, 1.0);
+                    let alpha = (60.0 + 195.0 * lit) * a;
+                    painter.circle_filled(
+                        egui::pos2(left + 8.0 + d as f32 * 22.0, top + row_h / 2.0),
+                        6.0 * breathe * a.max(0.3),
+                        Color32::from_white_alpha(alpha as u8),
+                    );
+                }
+                continue;
+            }
+
+            // dim the further away a line is, past lines a bit brighter than coming ones
+            let distance = active.map_or(3.0, |act| (i as f32 - act as f32).abs());
+            let depth = (1.0 - distance * 0.1).clamp(0.4, 1.0);
+            let past = active.is_some_and(|act| i < act);
+            let rest = if past { 0.42 } else { 0.32 } * depth;
+            let base_alpha = rest + (0.5 - rest) * a;
+            let base = Color32::from_white_alpha((255.0 * base_alpha) as u8);
+            // a bit of slide to the right while the line is active
+            let x = left + 6.0 * a;
+
+            let galleys: Vec<_> = rows[i]
+                .iter()
+                .map(|r| painter.layout_no_wrap(r.clone(), font.clone(), Color32::PLACEHOLDER))
+                .collect();
+            for (r, g) in galleys.iter().enumerate() {
+                painter.galley(egui::pos2(x, top + r as f32 * row_h), g.clone(), base);
+            }
+            // fill from left to right over the line's duration, soft front edge
+            if a > 0.0 {
+                let total: f32 = galleys.iter().map(|g| g.size().x).sum();
+                let p = if is_active { progress(i) } else { 1.0 };
+                let mut fill = total * p;
+                let bright = Color32::from_white_alpha((255.0 * a) as u8);
+                let soft = Color32::from_white_alpha((110.0 * a) as u8);
+                for (r, g) in galleys.iter().enumerate() {
+                    let w = g.size().x;
+                    let row_top = top + r as f32 * row_h;
+                    let lit = fill.clamp(0.0, w);
+                    let clip = |to: f32| {
+                        egui::Rect::from_min_max(
+                            egui::pos2(x - 2.0, row_top - 4.0),
+                            egui::pos2(x + to, row_top + row_h),
+                        )
+                    };
+                    if lit < w && fill > -14.0 {
+                        painter
+                            .with_clip_rect(clip((lit + 14.0).min(w + 2.0)).intersect(rect))
+                            .galley(egui::pos2(x, row_top), g.clone(), soft);
+                    }
+                    if lit > 0.0 {
+                        painter.with_clip_rect(clip(lit).intersect(rect)).galley(
+                            egui::pos2(x, row_top),
+                            g.clone(),
+                            bright,
+                        );
+                    }
+                    fill -= w;
+                }
+            }
+        }
+        if let Some(ms) = seek {
+            self.lyrics.user_offset = 0.0;
+            self.lyrics.user_at = None;
+            self.send(Cmd::Seek(ms));
+        }
+
+        if active.is_none() || lines.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    /// Lyrics without timestamps: just a scrollable text
+    fn plain_lyrics(&mut self, ui: &mut egui::Ui, rect: egui::Rect, text: &[String]) {
+        let width = (rect.width() - 100.0).clamp(200.0, 760.0);
+        let inner = egui::Rect::from_min_max(
+            egui::pos2(rect.center().x - width / 2.0, rect.top() + 90.0),
+            rect.right_bottom() - egui::vec2(0.0, 10.0),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        child.label(
+            RichText::new("Nicht synchronisiert")
+                .size(12.0)
+                .color(Color32::from_white_alpha(130)),
+        );
+        child.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                for line in text {
+                    if line.is_empty() {
+                        ui.add_space(16.0);
+                    } else {
+                        ui.label(
+                            RichText::new(line)
+                                .size(24.0)
+                                .color(Color32::from_white_alpha(220)),
+                        );
+                    }
+                }
+                ui.add_space(40.0);
+            });
     }
 
     fn mini_player(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, st: &State) {
@@ -1451,6 +2028,54 @@ impl MintifyApp {
             ui.add_space(14.0);
 
             // About
+            section(ui, "Updates", |ui| {
+                use crate::update::{Phase, UpdateCmd};
+                ui.label(format!("Installierte Version: {}", crate::update::CURRENT));
+                if ui
+                    .checkbox(&mut self.update_auto, "Automatisch nach Updates suchen")
+                    .changed()
+                {
+                    self.updater.send(UpdateCmd::SetAuto(self.update_auto));
+                }
+                let (phase, available) = self
+                    .updater
+                    .state
+                    .lock()
+                    .map(|s| (s.phase.clone(), s.available.as_ref().map(|r| r.version.clone())))
+                    .unwrap_or((Phase::Idle, None));
+                ui.horizontal(|ui| {
+                    let busy = matches!(phase, Phase::Checking | Phase::Downloading(_));
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Jetzt nach Updates suchen"))
+                        .clicked()
+                    {
+                        self.update_dismissed = None;
+                        self.updater.send(UpdateCmd::Check);
+                    }
+                    match (&phase, &available) {
+                        (Phase::Checking, _) => {
+                            ui.spinner();
+                        }
+                        (_, Some(v)) => {
+                            ui.colored_label(theme::accent(), format!("Version {v} verfügbar"));
+                            if self.update_dismissed.is_some()
+                                && ui.button("Anzeigen").clicked()
+                            {
+                                self.update_dismissed = None;
+                            }
+                        }
+                        (Phase::UpToDate, None) => {
+                            ui.colored_label(theme::secondary(), "Du hast die neueste Version.");
+                        }
+                        (Phase::Error(e), None) => {
+                            ui.colored_label(theme::danger(), e);
+                        }
+                        _ => {}
+                    }
+                });
+            });
+            ui.add_space(12.0);
+
             section(ui, "Über Mintify", |ui| {
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.horizontal(|ui| {
@@ -1697,8 +2322,14 @@ impl MintifyApp {
             ui.add(egui::Slider::new(&mut l.ui_scale, 0.7..=1.6).text("Gesamtgröße"));
             ui.checkbox(&mut l.show_covers, "Cover in Titellisten anzeigen");
             ui.checkbox(&mut l.show_album_column, "Album-Spalte anzeigen");
+            ui.checkbox(&mut l.animations, "Animationen");
+            ui.add_enabled(
+                l.animations,
+                egui::Slider::new(&mut l.anim_speed, 0.5..=2.0).text("Animationstempo"),
+            );
             let scale_changed = (before.ui_scale - l.ui_scale).abs() > f32::EPSILON;
             if *l != before {
+                theme::set_animation(ctx, l.animations, l.anim_speed);
                 theme::save_appearance(&self.appearance);
                 if scale_changed {
                     ctx.set_zoom_factor(self.appearance.layout.ui_scale.clamp(0.7, 1.6));
@@ -1706,6 +2337,7 @@ impl MintifyApp {
             }
             if ui.button("Layout zurücksetzen").clicked() {
                 self.appearance.layout = theme::Layout::default();
+                theme::set_animation(ctx, true, 1.0);
                 theme::save_appearance(&self.appearance);
                 ctx.set_zoom_factor(1.0);
             }

@@ -1,9 +1,5 @@
-New in 0.1.4:
+New in 0.1.6:
 
-- Like songs with the heart next to each track and in the player bar.
-- Add songs to your own playlists, either from the right-click menu or the "+" in the player bar.
-- Click an artist name to open their page with popular tracks and their albums and singles. Albums open as their own page.
-- Right-click on a track for more: like, add to playlist, go to artist or album, copy link.
-- Hovering Mintify in the taskbar now shows previous, play/pause and next buttons under the preview.
+- Mintify now tells you when a new version is out. It checks GitHub shortly after starting and every few hours. "Update now" downloads the installer, updates in the background and restarts Mintify. You can also skip a version or check manually under Settings > Updates.
 
-Note: Mintify needs a few extra permissions for likes and playlists, so it asks you to log in once more after the update.
+If you're coming from 0.1.4 or older, this release also includes synced lyrics and the animated UI from 0.1.5.
